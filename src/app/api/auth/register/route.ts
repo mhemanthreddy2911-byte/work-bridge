@@ -1,77 +1,44 @@
 import { NextRequest, NextResponse } from 'next/server'
+import bcrypt from 'bcryptjs'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
-import { generateOTP, generateProfileId } from '@/lib/auth'
+import { generateProfileId, setSessionCookie } from '@/lib/auth'
+import { ApiError, failure } from '@/lib/api'
 
-const registerSchema = z.object({
-  name: z.string().min(2, 'Full name is required'),
-  email: z.string().email('Valid email is required'),
-  location: z.string().min(1, 'Location is required'),
-  pincode: z.string().optional(),
-  education: z.string().min(1, 'Education level is required'),
-  experienceYears: z.coerce.number().min(0),
-  primarySkill: z.string().min(1, 'Primary skill is required'),
-  specialSkills: z.array(z.string()).default([]),
+const schema = z.object({
+  name: z.string().trim().min(2).max(100),
+  email: z.string().trim().toLowerCase().email(),
+  password: z.string().min(8, 'Use at least 8 characters').max(72),
+  role: z.enum(['WORKER', 'HIRER', 'BOTH']),
+  location: z.string().trim().min(1).max(200),
+  pincode: z.string().trim().max(20).default(''),
+  education: z.string().max(100),
+  experienceYears: z.coerce.number().int().min(0).max(70),
+  primarySkill: z.string().max(100),
+  specialSkills: z.string().max(500).default(''),
   workType: z.enum(['DAILY_SHIFT', 'LONG_TERM', 'BOTH']),
-  bio: z.string().optional(),
-  isAvailableNow: z.boolean().default(false),
+  bio: z.string().max(1000).default(''),
 })
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json()
-    const data = registerSchema.parse(body)
-
-    const existing = await prisma.user.findUnique({ where: { email: data.email } })
-    if (existing) {
-      return NextResponse.json({ error: 'Email already registered' }, { status: 409 })
+    const { password, primarySkill, specialSkills, ...data } = schema.parse(await req.json())
+    if (await prisma.user.findUnique({ where: { email: data.email } })) {
+      throw new ApiError('Email already registered', 409)
     }
-
-    const otp = generateOTP()
-    const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000)
-    const profileId = generateProfileId()
-
-    const allSkills = [data.primarySkill, ...data.specialSkills].filter(Boolean)
-
     const user = await prisma.user.create({
       data: {
-        profileId,
-        name: data.name,
-        email: data.email,
-        otpCode: otp,
-        otpExpiresAt,
-        isVerified: false,
-        role: data.workType === 'BOTH' ? 'BOTH' : data.workType === 'DAILY_SHIFT' ? 'WORKER' : 'HIRER',
-        education: data.education,
-        experienceYears: data.experienceYears,
-        location: data.location,
-        pincode: data.pincode || '',
-        skills: allSkills,
-        workType: data.workType,
-        bio: data.bio || '',
-        isAvailableNow: data.isAvailableNow,
+        ...data,
+        profileId: generateProfileId(),
+        passwordHash: await bcrypt.hash(password, 10),
+        skills: [primarySkill, ...specialSkills.split(',').map((s) => s.trim())].filter(Boolean),
+        wallet: { create: {} },
       },
     })
-
-    await prisma.wallet.create({
-      data: {
-        userId: user.id,
-        availableBalance: '0',
-        escrowBalance: '0',
-        totalEarnings: '0',
-      },
-    })
-
-    console.log(`[OTP] ${data.email}: ${otp}`)
-
-    return NextResponse.json({
-      success: true,
-      message: 'OTP sent to email',
-      email: data.email,
-      profileId,
-      otp: process.env.NODE_ENV === 'development' ? otp : undefined,
-    })
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Registration failed' }, { status: 400 })
+    const res = NextResponse.json({ success: true }, { status: 201 })
+    setSessionCookie(res, user.id)
+    return res
+  } catch (err) {
+    return failure(err)
   }
 }

@@ -1,3 +1,4 @@
+import bcrypt from 'bcryptjs'
 import { PrismaClient, UserRole, WorkType, JobStatus, TimePeriod, BookingStatus, TransactionType, TransactionStatus, MediaType, MessageType } from '@prisma/client'
 
 const prisma = new PrismaClient()
@@ -74,23 +75,23 @@ async function main() {
     { name: 'Royal Events Catering', email: 'hirer4@workbridge.local', role: 'HIRER' as UserRole, city: 'Chennai', rating: 4.9, reviews: 8, balance: 55000 },
   ]
 
-  let profileCounter = 104920
+  let profileCounter = 104921
 
   for (const w of workerData) {
-    const profileId = `WB-${104920 + profileCounter++}`
+    const profileId = `WB-${profileCounter++}`
     const user = await prisma.user.create({
       data: {
         profileId,
         name: w.name,
         email: w.email,
-        passwordHash: '$2b$10$hashplaceholder',
+        passwordHash: await bcrypt.hash('Demo@1234', 10),
         isVerified: true,
         role: 'WORKER',
         education: 'High School',
         experienceYears: w.exp,
         location: w.city,
         pincode: '400001',
-        skills: WORKER_SKILLS[w.skill],
+        skills: [w.skill, ...WORKER_SKILLS[w.skill]],
         workType: 'BOTH',
         bio: `Experienced ${w.skill} with ${w.exp} years of work experience. Reliable and punctual professional.`,
         isAvailableNow: Math.random() > 0.5,
@@ -159,13 +160,13 @@ async function main() {
   }
 
   for (const h of hirerData) {
-    const profileId = `WB-${204920 + profileCounter++}`
+    const profileId = `WB-${204920 + users.length - workerData.length}`
     const user = await prisma.user.create({
       data: {
         profileId,
         name: h.name,
         email: h.email,
-        passwordHash: '$2b$10$hashplaceholder',
+        passwordHash: await bcrypt.hash('Demo@1234', 10),
         isVerified: true,
         role: 'HIRER',
         education: 'Graduate',

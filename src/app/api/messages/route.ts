@@ -1,89 +1,62 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
-import { getUserFromToken, getTokenFromHeader } from '@/lib/auth'
+import { getUser } from '@/lib/auth'
+import { ApiError, failure, unauthorized } from '@/lib/api'
 
-async function getUser(req: NextRequest) {
-  const token = getTokenFromHeader(req.headers.get('authorization')) || req.cookies.get('wb_token')?.value
-  if (!token) return null
-  return getUserFromToken(token)
+const schema = z.object({ to: z.string(), content: z.string().trim().min(1).max(2000) })
+const person = { select: { profileId: true, name: true } }
+
+async function findOther(profileId: string) {
+  const other = await prisma.user.findUnique({ where: { profileId }, select: { id: true, profileId: true, name: true } })
+  if (!other) throw new ApiError('No user has that Profile ID', 404)
+  return other
 }
 
-const messageSchema = z.object({
-  receiverId: z.string(),
-  jobId: z.string().optional(),
-  bookingId: z.string().optional(),
-  content: z.string().optional(),
-  type: z.enum(['TEXT', 'IMAGE', 'VIDEO', 'VOICE_NOTE']).default('TEXT'),
-  attachmentUrl: z.string().optional(),
-  translatedContent: z.string().optional(),
-})
-
+// With ?with=WB-123456 returns that conversation, otherwise the list of conversations.
 export async function GET(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
+  try {
+    const user = await getUser(req)
+    if (!user) return unauthorized()
+    const withId = req.nextUrl.searchParams.get('with')
 
-  const { searchParams } = new URL(req.url)
-  const otherId = searchParams.get('otherId')
-  const jobId = searchParams.get('jobId')
-  const limit = parseInt(searchParams.get('limit') || '100')
+    if (withId) {
+      const other = await findOther(withId)
+      const latest = await prisma.message.findMany({
+        where: { OR: [{ senderId: user.id, receiverId: other.id }, { senderId: other.id, receiverId: user.id }] },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      })
+      await prisma.message.updateMany({ where: { senderId: other.id, receiverId: user.id, isRead: false }, data: { isRead: true } })
+      return NextResponse.json({ other, messages: latest.reverse() })
+    }
 
-  const where: any = {}
-  if (otherId) {
-    where.OR = [
-      { senderId: user.id, receiverId: otherId },
-      { senderId: otherId, receiverId: user.id },
-    ]
-  }
-  if (jobId) where.jobId = jobId
-
-  const messages = await prisma.message.findMany({
-    where,
-    include: {
-      sender: { select: { profileId: true, name: true, profileImageUrl: true } },
-      receiver: { select: { profileId: true, name: true } },
-    },
-    orderBy: { createdAt: 'desc' },
-    take: limit,
-  })
-
-  if (otherId) {
-    await prisma.message.updateMany({
-      where: { receiverId: user.id, senderId: otherId, isRead: false },
-      data: { isRead: true },
+    const recent = await prisma.message.findMany({
+      where: { OR: [{ senderId: user.id }, { receiverId: user.id }] },
+      include: { sender: person, receiver: person },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
     })
+    const conversations = new Map<string, { profileId: string; name: string; last: string }>()
+    for (const m of recent) {
+      const other = m.senderId === user.id ? m.receiver : m.sender
+      if (!conversations.has(other.profileId)) conversations.set(other.profileId, { ...other, last: m.content ?? '' })
+    }
+    return NextResponse.json({ conversations: [...conversations.values()] })
+  } catch (err) {
+    return failure(err)
   }
-
-  return NextResponse.json({ messages })
 }
 
 export async function POST(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
-
   try {
-    const body = await req.json()
-    const data = messageSchema.parse(body)
-
-    const message = await prisma.message.create({
-      data: {
-        senderId: user.id,
-        receiverId: data.receiverId,
-        jobId: data.jobId,
-        bookingId: data.bookingId,
-        content: data.content,
-        type: data.type,
-        attachmentUrl: data.attachmentUrl,
-        translatedContent: data.translatedContent,
-      },
-      include: {
-        sender: { select: { profileId: true, name: true } },
-        receiver: { select: { profileId: true, name: true } },
-      },
-    })
-
+    const user = await getUser(req)
+    if (!user) return unauthorized()
+    const { to, content } = schema.parse(await req.json())
+    const other = await findOther(to)
+    const message = await prisma.message.create({ data: { senderId: user.id, receiverId: other.id, content } })
     return NextResponse.json({ message }, { status: 201 })
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Failed to send message' }, { status: 400 })
+  } catch (err) {
+    return failure(err)
   }
 }

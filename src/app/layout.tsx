@@ -3,7 +3,7 @@ import { Inter } from 'next/font/google'
 import './globals.css'
 import AIFloatingWidget from '@/components/ai/AIFloatingWidget'
 
-const inter = Inter({ subsets: ['latin'], variable: '--font-sans' })
+const inter = Inter({ subsets: ['latin'] })
 
 export const metadata: Metadata = {
   title: 'WorkBridge - Skill-First Work & Hiring Platform',
@@ -12,8 +12,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${inter.variable} h-full`}>
-      <body className="min-h-full antialiased">
+    <html lang="en">
+      <body className={`${inter.className} antialiased`}>
         {children}
         <AIFloatingWidget />
       </body>

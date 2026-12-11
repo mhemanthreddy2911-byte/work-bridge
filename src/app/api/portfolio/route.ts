@@ -1,64 +1,47 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
-import { getUserFromToken, getTokenFromHeader } from '@/lib/auth'
+import { getUser } from '@/lib/auth'
+import { failure, unauthorized } from '@/lib/api'
 
-async function getUser(req: NextRequest) {
-  const token = getTokenFromHeader(req.headers.get('authorization')) || req.cookies.get('wb_token')?.value
-  if (!token) return null
-  return getUserFromToken(token)
-}
-
-const portfolioSchema = z.object({
-  mediaType: z.enum(['VIDEO', 'IMAGE', 'TEXT']),
-  title: z.string().min(1),
-  description: z.string().optional(),
-  skillTag: z.string().optional(),
-  mediaUrl: z.string(),
-  thumbnailUrl: z.string().optional(),
-  durationSec: z.coerce.number().optional(),
-  isPublic: z.boolean().default(true),
-})
+const schema = z
+  .object({
+    mediaType: z.enum(['VIDEO', 'IMAGE', 'TEXT']),
+    title: z.string().trim().min(1).max(200),
+    description: z.string().max(2000).default(''),
+    skillTag: z.string().max(100).default(''),
+    mediaUrl: z.string().max(700_000, 'Image is too large').default(''),
+  })
+  .refine(
+    (d) =>
+      d.mediaType === 'TEXT' ||
+      (d.mediaType === 'IMAGE' ? d.mediaUrl.startsWith('data:image/jpeg;base64,') : d.mediaUrl.startsWith('https://')),
+    { message: 'Add a photo, or an https:// link for a video', path: ['mediaUrl'] },
+  )
 
 export async function GET(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
-
-  const { searchParams } = new URL(req.url)
-  const ownerId = searchParams.get('ownerId') || user.id
-
-  const items = await prisma.portfolioItem.findMany({
-    where: { userId: ownerId, isPublic: true },
-    orderBy: { createdAt: 'desc' },
-  })
-
-  return NextResponse.json({ items })
+  try {
+    const user = await getUser(req)
+    if (!user) return unauthorized()
+    const items = await prisma.portfolioItem.findMany({
+      where: { userId: user.id },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    })
+    return NextResponse.json({ items })
+  } catch (err) {
+    return failure(err)
+  }
 }
 
 export async function POST(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
-
   try {
-    const body = await req.json()
-    const data = portfolioSchema.parse(body)
-
-    const item = await prisma.portfolioItem.create({
-      data: {
-        userId: user.id,
-        mediaType: data.mediaType,
-        title: data.title,
-        description: data.description,
-        skillTag: data.skillTag,
-        mediaUrl: data.mediaUrl,
-        thumbnailUrl: data.thumbnailUrl,
-        durationSec: data.durationSec,
-        isPublic: data.isPublic,
-      },
-    })
-
-    return NextResponse.json({ item }, { status: 201 })
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Failed to upload portfolio item' }, { status: 400 })
+    const user = await getUser(req)
+    if (!user) return unauthorized()
+    const data = schema.parse(await req.json())
+    const item = await prisma.portfolioItem.create({ data: { ...data, userId: user.id } })
+    return NextResponse.json({ item: { id: item.id } }, { status: 201 })
+  } catch (err) {
+    return failure(err)
   }
 }

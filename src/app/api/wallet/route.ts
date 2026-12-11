@@ -1,63 +1,39 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
-import { getUserFromToken, getTokenFromHeader } from '@/lib/auth'
+import { getUser } from '@/lib/auth'
+import { ApiError, failure, unauthorized } from '@/lib/api'
 
-async function getUser(req: NextRequest) {
-  const token = getTokenFromHeader(req.headers.get('authorization')) || req.cookies.get('wb_token')?.value
-  if (!token) return null
-  return getUserFromToken(token)
-}
+const MAX_DEMO_BALANCE = 100_000
+const schema = z.object({ amount: z.coerce.number().int().positive().max(10_000) })
 
 export async function GET(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
-
-  const wallet = await prisma.wallet.findUnique({ where: { userId: user.id } })
-  if (!wallet) {
-    return NextResponse.json({
-      availableBalance: '0',
-      escrowBalance: '0',
-      totalEarnings: '0',
-    })
+  try {
+    const user = await getUser(req)
+    if (!user) return unauthorized()
+    return NextResponse.json({ wallet: user.wallet })
+  } catch (err) {
+    return failure(err)
   }
-
-  return NextResponse.json({ wallet })
 }
 
+// Adds play money only. No payment provider is connected.
 export async function POST(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
-
   try {
-    const body = await req.json()
-    const { type, amount, description } = body
-
+    const user = await getUser(req)
+    if (!user) return unauthorized()
+    const { amount } = schema.parse(await req.json())
     const wallet = await prisma.wallet.findUnique({ where: { userId: user.id } })
-    if (!wallet) return NextResponse.json({ error: 'Wallet not found' }, { status: 404 })
-
-    const amt = parseFloat(amount)
-    let update: any = {}
-    if (type === 'DEPOSIT') {
-      update.availableBalance = (parseFloat(wallet.availableBalance.toString()) + amt).toString()
-    }
-
-    const tx = await prisma.transaction.create({
-      data: {
-        walletId: wallet.id,
-        type,
-        amount: amt.toString(),
-        status: 'COMPLETED',
-        description,
-      },
-    })
-
-    await prisma.wallet.update({
-      where: { id: wallet.id },
-      data: update,
-    })
-
-    return NextResponse.json({ transaction: tx, wallet: { ...wallet, ...update } }, { status: 201 })
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Transaction failed' }, { status: 400 })
+    if (!wallet) throw new ApiError('Wallet not found', 404)
+    if (Number(wallet.availableBalance) + amount > MAX_DEMO_BALANCE) throw new ApiError('Demo balance limit reached')
+    await prisma.$transaction([
+      prisma.wallet.update({ where: { id: wallet.id }, data: { availableBalance: { increment: amount } } }),
+      prisma.transaction.create({
+        data: { walletId: wallet.id, type: 'DEPOSIT', amount, status: 'COMPLETED', description: 'Demo funds' },
+      }),
+    ])
+    return NextResponse.json({ success: true }, { status: 201 })
+  } catch (err) {
+    return failure(err)
   }
 }

@@ -1,39 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server'
+import bcrypt from 'bcryptjs'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
-import { generateToken, createSession } from '@/lib/auth'
+import { setSessionCookie } from '@/lib/auth'
+import { ApiError, failure } from '@/lib/api'
 
-const loginSchema = z.object({
-  email: z.string().email(),
-})
+const schema = z.object({ email: z.string().trim().toLowerCase().email(), password: z.string().min(1).max(72) })
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json()
-    const { email } = loginSchema.parse(body)
-
+    const { email, password } = schema.parse(await req.json())
     const user = await prisma.user.findUnique({ where: { email } })
-    if (!user) {
-      return NextResponse.json({ error: 'User not found' }, { status: 404 })
+    if (!user?.passwordHash || !(await bcrypt.compare(password, user.passwordHash))) {
+      throw new ApiError('Wrong email or password', 401)
     }
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString()
-    const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000)
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { otpCode: otp, otpExpiresAt },
-    })
-
-    console.log(`[OTP-LOGIN] ${email}: ${otp}`)
-
-    return NextResponse.json({
-      success: true,
-      message: 'OTP sent to email',
-      email,
-      otp: process.env.NODE_ENV === 'development' ? otp : undefined,
-    })
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Login failed' }, { status: 400 })
+    const res = NextResponse.json({ success: true })
+    setSessionCookie(res, user.id)
+    return res
+  } catch (err) {
+    return failure(err)
   }
 }

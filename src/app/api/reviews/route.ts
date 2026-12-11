@@ -1,83 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
-import { getUserFromToken, getTokenFromHeader } from '@/lib/auth'
+import { getUser } from '@/lib/auth'
+import { ApiError, failure, unauthorized } from '@/lib/api'
 
-async function getUser(req: NextRequest) {
-  const token = getTokenFromHeader(req.headers.get('authorization')) || req.cookies.get('wb_token')?.value
-  if (!token) return null
-  return getUserFromToken(token)
-}
-
-const reviewSchema = z.object({
+const schema = z.object({
   bookingId: z.string(),
-  stars: z.coerce.number().min(1).max(5),
-  skillTags: z.array(z.string()).default([]),
-  comment: z.string().optional(),
+  stars: z.coerce.number().int().min(1).max(5),
+  comment: z.string().max(1000).default(''),
 })
 
-export async function GET(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
-
-  const { searchParams } = new URL(req.url)
-  const revieweeId = searchParams.get('revieweeId')
-  const limit = parseInt(searchParams.get('limit') || '50')
-
-  const reviews = await prisma.review.findMany({
-    where: revieweeId ? { revieweeId } : {},
-    include: {
-      reviewer: { select: { profileId: true, name: true, profileImageUrl: true } },
-      reviewee: { select: { profileId: true, name: true } },
-    },
-    orderBy: { createdAt: 'desc' },
-    take: limit,
-  })
-
-  return NextResponse.json({ reviews })
-}
-
 export async function POST(req: NextRequest) {
-  const user = await getUser(req)
-  if (!user) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
-
   try {
-    const body = await req.json()
-    const data = reviewSchema.parse(body)
-
+    const user = await getUser(req)
+    if (!user) return unauthorized()
+    const data = schema.parse(await req.json())
     const booking = await prisma.booking.findUnique({ where: { id: data.bookingId } })
-    if (!booking) return NextResponse.json({ error: 'Booking not found' }, { status: 404 })
-
+    if (!booking || (booking.workerId !== user.id && booking.hirerId !== user.id)) {
+      throw new ApiError('Booking not found', 404)
+    }
+    if (booking.status !== 'COMPLETED') throw new ApiError('You can review after the work is completed')
+    if (await prisma.review.findFirst({ where: { bookingId: booking.id, reviewerId: user.id } })) {
+      throw new ApiError('You already reviewed this booking', 409)
+    }
     const revieweeId = booking.workerId === user.id ? booking.hirerId : booking.workerId
-
-    const review = await prisma.review.create({
-      data: {
-        bookingId: data.bookingId,
-        reviewerId: user.id,
-        revieweeId,
-        stars: data.stars,
-        skillTags: data.skillTags,
-        comment: data.comment || '',
-      },
-      include: {
-        reviewer: { select: { profileId: true, name: true } },
-        reviewee: { select: { profileId: true, name: true } },
-      },
-    })
-
-    // Update reviewee rating
-    const allReviews = await prisma.review.findMany({ where: { revieweeId } })
-    const avg = allReviews.reduce((sum, r) => sum + r.stars, 0) / allReviews.length
+    await prisma.review.create({ data: { ...data, reviewerId: user.id, revieweeId } })
+    const stats = await prisma.review.aggregate({ where: { revieweeId }, _avg: { stars: true }, _count: true })
     await prisma.user.update({
       where: { id: revieweeId },
-      data: {
-        ratingAvg: avg.toFixed(2),
-        totalReviews: allReviews.length,
-      },
+      data: { ratingAvg: (stats._avg.stars ?? 0).toFixed(2), totalReviews: stats._count },
     })
-
-    return NextResponse.json({ review }, { status: 201 })
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Failed to submit review' }, { status: 400 })
+    return NextResponse.json({ success: true }, { status: 201 })
+  } catch (err) {
+    return failure(err)
   }
 }
